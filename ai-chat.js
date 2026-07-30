@@ -227,6 +227,63 @@ function compileHTMLTable(rows) {
 }
 
 // Call Gemini API
+// Active Gemini model reference (cached dynamically)
+let activeModel = null;
+
+async function getBestAvailableModel(apiKey) {
+    if (activeModel) return activeModel;
+    
+    // Check session cache
+    const cachedModel = sessionStorage.getItem('gemini_active_model');
+    if (cachedModel) {
+        activeModel = cachedModel;
+        return activeModel;
+    }
+    
+    // Priority order of models (preferred newest first)
+    const priorityModels = [
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-flash-latest",
+        "gemini-1.5-flash"
+    ];
+    
+    try {
+        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
+        if (response.ok) {
+            const data = await response.json();
+            const availableNames = data.models ? data.models.map(m => m.name.replace('models/', '')) : [];
+            
+            // Match the best available model
+            for (const model of priorityModels) {
+                if (availableNames.includes(model)) {
+                    activeModel = model;
+                    sessionStorage.setItem('gemini_active_model', activeModel);
+                    console.log(`Auto-detected active model: ${activeModel}`);
+                    return activeModel;
+                }
+            }
+            
+            // Fallback to any model containing 'flash'
+            const anyFlash = availableNames.find(name => name.toLowerCase().includes('flash'));
+            if (anyFlash) {
+                activeModel = anyFlash;
+                sessionStorage.setItem('gemini_active_model', activeModel);
+                console.log(`Auto-detected backup flash model: ${activeModel}`);
+                return activeModel;
+            }
+        }
+    } catch (e) {
+        console.error("Failed to auto-detect best model, using default fallback:", e);
+    }
+    
+    activeModel = "gemini-2.0-flash";
+    return activeModel;
+}
+
+// Call Gemini API
 async function callGeminiAPI(apiKey, messages, tools, modelName = "gemini-2.0-flash") {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
     
@@ -289,13 +346,15 @@ async function getAIResponse(userMessageText) {
     let maxLoops = 5;
     while (maxLoops > 0) {
         try {
+            const detectedModel = await getBestAvailableModel(apiKey);
             let apiResponse;
             try {
-                // Try with gemini-2.0-flash first
-                apiResponse = await callGeminiAPI(apiKey, chatHistory, geminiTools, "gemini-2.0-flash");
+                apiResponse = await callGeminiAPI(apiKey, chatHistory, geminiTools, detectedModel);
             } catch (err) {
-                console.warn("Failed with gemini-2.0-flash, trying gemini-flash-latest fallback...", err);
-                // Fallback to gemini-flash-latest
+                console.warn(`Failed with auto-detected model ${detectedModel}, trying fallback...`, err);
+                // Clear cache on failure
+                sessionStorage.removeItem('gemini_active_model');
+                activeModel = null;
                 apiResponse = await callGeminiAPI(apiKey, chatHistory, geminiTools, "gemini-flash-latest");
             }
 
@@ -466,6 +525,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // Save API Key
     saveKeyBtn.addEventListener('click', () => {
         const key = apiKeyInput.value.trim();
+        // Clear cached model to force redetection for new API Key
+        sessionStorage.removeItem('gemini_active_model');
+        activeModel = null;
+        
         if (key) {
             localStorage.setItem('gemini_api_key', key);
             alert("Đã lưu API Key thành công!");
