@@ -227,8 +227,8 @@ function compileHTMLTable(rows) {
 }
 
 // Call Gemini API
-async function callGeminiAPI(apiKey, messages, tools) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+async function callGeminiAPI(apiKey, messages, tools, modelName = "gemini-2.0-flash") {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
     
     // Ensure no 'function' role is passed to the API
     const sanitizedMessages = messages.map(msg => {
@@ -275,8 +275,11 @@ async function callGeminiAPI(apiKey, messages, tools) {
 async function getAIResponse(userMessageText) {
     let apiKey = localStorage.getItem('gemini_api_key');
     if (!apiKey) {
-        return "Vui lòng cấu hình Gemini API Key.";
+        return "Vui lòng cấu hình Gemini API Key bằng cách click vào biểu tượng bánh răng cài đặt (⚙️) ở góc trên bên phải khung chat.";
     }
+    
+    // Backup chat history to rollback in case of error
+    const historyBackup = JSON.parse(JSON.stringify(chatHistory));
     
     chatHistory.push({
         role: 'user',
@@ -286,11 +289,27 @@ async function getAIResponse(userMessageText) {
     let maxLoops = 5;
     while (maxLoops > 0) {
         try {
-            const apiResponse = await callGeminiAPI(apiKey, chatHistory, geminiTools);
+            let apiResponse;
+            try {
+                // Try with gemini-2.0-flash first
+                apiResponse = await callGeminiAPI(apiKey, chatHistory, geminiTools, "gemini-2.0-flash");
+            } catch (err) {
+                console.warn("Failed with gemini-2.0-flash, trying gemini-flash-latest fallback...", err);
+                // Fallback to gemini-flash-latest
+                apiResponse = await callGeminiAPI(apiKey, chatHistory, geminiTools, "gemini-flash-latest");
+            }
+
+            if (apiResponse.error) {
+                throw new Error(apiResponse.error.message);
+            }
+
             const candidate = apiResponse.candidates?.[0];
             const content = candidate?.content;
-            const parts = content?.parts || [];
-            
+            if (!content || !content.parts) {
+                throw new Error("Không nhận được phản hồi hợp lệ từ AI (có thể do giới hạn an toàn hoặc hết hạn API key).");
+            }
+
+            const parts = content.parts || [];
             const functionCalls = parts.filter(p => p.functionCall);
             
             if (functionCalls.length > 0) {
@@ -338,7 +357,8 @@ async function getAIResponse(userMessageText) {
             
         } catch (error) {
             console.error("Gemini API Error:", error);
-            chatHistory.pop(); // Remove the failed turn
+            // Rollback chat history to the last stable state
+            chatHistory = historyBackup;
             
             // Try to fetch available models to diagnose the issue
             try {
@@ -362,34 +382,46 @@ async function getAIResponse(userMessageText) {
 // Synchronize API Key with Firestore so it shares across devices automatically without storing it in Git
 function syncAPIKeyWithFirestore() {
     if (typeof firebase !== 'undefined' && typeof isFirebaseConfigured !== 'undefined' && isFirebaseConfigured) {
-        const db = firebase.firestore();
-        const localKey = localStorage.getItem('gemini_api_key');
-        
-        db.collection('system_config').doc('gemini_config').get().then(doc => {
-            if (doc.exists) {
-                const firestoreKey = doc.data().apiKey;
-                if (firestoreKey && firestoreKey !== localKey) {
-                    localStorage.setItem('gemini_api_key', firestoreKey);
-                    console.log("Gemini API Key synchronized from Firestore.");
-                }
-            } else {
-                // If it doesn't exist in Firestore but exists in localStorage, upload it
-                if (localKey) {
-                    db.collection('system_config').doc('gemini_config').set({ apiKey: localKey })
-                        .then(() => console.log("Gemini API Key synchronized to Firestore."))
-                        .catch(err => console.error("Error syncing API Key to Firestore:", err));
-                }
+        try {
+            // Safety check: initialize Firebase if not yet initialized by main.js
+            if (!firebase.apps.length) {
+                firebase.initializeApp(firebaseConfig);
             }
-        }).catch(err => {
-            console.error("Firestore API Key check error:", err);
-        });
+            const db = firebase.firestore();
+            const localKey = localStorage.getItem('gemini_api_key');
+            
+            db.collection('system_config').doc('gemini_config').get().then(doc => {
+                if (doc.exists) {
+                    const firestoreKey = doc.data().apiKey;
+                    if (firestoreKey && firestoreKey !== localKey) {
+                        localStorage.setItem('gemini_api_key', firestoreKey);
+                        console.log("Gemini API Key synchronized from Firestore.");
+                    }
+                } else {
+                    // If it doesn't exist in Firestore but exists in localStorage, upload it
+                    if (localKey) {
+                        db.collection('system_config').doc('gemini_config').set({ apiKey: localKey })
+                            .then(() => console.log("Gemini API Key synchronized to Firestore."))
+                            .catch(err => console.error("Error syncing API Key to Firestore:", err));
+                    }
+                }
+            }).catch(err => {
+                console.error("Firestore API Key check error:", err);
+            });
+        } catch (err) {
+            console.error("Firebase initialization failed in syncAPIKeyWithFirestore:", err);
+        }
     }
 }
 
 // UI Setup and Controller
 document.addEventListener('DOMContentLoaded', () => {
-    // Start self-sync of Gemini API Key via Firestore
-    syncAPIKeyWithFirestore();
+    // Start self-sync of Gemini API Key via Firestore with a safety try-catch block
+    try {
+        syncAPIKeyWithFirestore();
+    } catch (err) {
+        console.error("Failed to execute syncAPIKeyWithFirestore:", err);
+    }
 
     const chatBtn = document.getElementById('ai-chat-btn');
     const chatWindow = document.getElementById('ai-chat-window');
@@ -448,9 +480,9 @@ document.addEventListener('DOMContentLoaded', () => {
     // Send message on click
     sendBtn.addEventListener('click', sendMessage);
 
-    // Send message on Enter keypress
+    // Send message on Enter keypress (accounting for Vietnamese IME composing state)
     chatInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
+        if (e.key === 'Enter' && !e.isComposing) {
             sendMessage();
         }
     });
